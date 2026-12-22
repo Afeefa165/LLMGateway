@@ -1,0 +1,23 @@
+# Virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Pytest
+.pytest_cache/
+
+# Environment variables / secrets
+.env
+
+# Coverage
+.coverage
+htmlcov/
+
+pyproject.toml
+
+uv.lock
+
+#VS code
+.vscode/
