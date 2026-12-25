@@ -36,7 +36,18 @@ def mock_failure(request):
         500,
         json={"detail": "Mock provider failure"}
     )
-    
+
+def mock_stream(request):
+    return httpx.Response(
+        200,
+        content=(
+            'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"there"}}]}\n\n'
+            'data: [DONE]\n\n'
+        ),
+        headers={"content-type": "text/event-stream"}
+    )
+       
 @pytest.mark.anyio
 async def test_gateway_health():
     async with LifespanManager(app):
@@ -93,3 +104,33 @@ async def test_gateway_forwarded_failure():
             )
     assert response.status_code == 502
     assert response.json()["detail"] == "Mock provider returned an error: 500"
+    
+@pytest.mark.anyio
+async def test_gateway_streaming():
+    async with LifespanManager(app):
+        await app.state.client.aclose()
+
+        app.state.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(mock_stream)
+        )
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "gpt-4",
+                    "messages": [
+                        {"role": "user", "content": "Hello"}
+                    ],
+                    "stream": True
+                }
+            )
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    assert "Hello" in response.text
+    assert "there" in response.text
+    assert "data: [DONE]" in response.text
