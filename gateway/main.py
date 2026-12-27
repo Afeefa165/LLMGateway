@@ -1,8 +1,18 @@
+from dotenv import load_dotenv
+
+load_dotenv()
 from fastapi import FastAPI, HTTPException, status,Request
 from pydantic import BaseModel
 import httpx
 from contextlib import asynccontextmanager
 from fastapi.responses import StreamingResponse
+import os
+from gateway.providers.ollama import OllamaProvider
+from gateway.providers.groq import GroqProvider
+from gateway.model_registry import resolve_model
+from gateway.providers.errors import ProviderError
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 class HealthCheck(BaseModel):
     status: str = "OK"
@@ -43,12 +53,20 @@ class ChatCompletionResponse(BaseModel):
     
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.client = httpx.AsyncClient(timeout=5.0)
+    app.state.client = httpx.AsyncClient(
+        timeout=httpx.Timeout(120.0, connect=10.0)
+    )
+
+    app.state.providers = {
+        "ollama": OllamaProvider(app.state.client),
+        "groq": GroqProvider(app.state.client, GROQ_API_KEY)
+    }
+
     yield
+
     await app.state.client.aclose()
 
 app = FastAPI(lifespan=lifespan)
-
 @app.get(
     "/health",
     tags=["healthcheck"],
@@ -78,25 +96,29 @@ async def stream_from_mock(client, payload):
           status_code=200,
           response_model=None)
 
+@app.post(
+    "/v1/chat/completions",
+    tags=["chat"],
+    status_code=200,
+    response_model=None
+)
 async def forward_request(request: Request, chatRequest: ChatCompletionRequest):
-    
-    payload = chatRequest.model_dump()
-    try:
-        if chatRequest.stream:
-                 return StreamingResponse(
-                    stream_from_mock(request.app.state.client, payload),
-                    media_type="text/event-stream"
-        )
-        else:
-            response = await request.app.state.client.post(
-            "http://127.0.0.1:8000/v1/chat/completions",
-            json=payload
-            )
-            response.raise_for_status()
-            return response.json()
 
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Mock provider returned an error: {exc.response.status_code}"
-        )
+    try:
+        model_config = resolve_model(chatRequest.model)
+
+        provider_name = model_config["provider"]
+        provider = request.app.state.providers[provider_name]
+
+        chatRequest.model = model_config["model"]
+
+        result = await provider.chat(chatRequest)
+
+        return result
+
+    except ValueError as exc:
+        raise(HTTPException(status_code=status.HTTP_400_BAD_REQUEST,detail=str(exc))) from exc
+    
+    except ProviderError as exc:
+        status_code = 503 if exc.status_code is None else 502
+        raise (HTTPException(status_code=status_code,detail=f"{exc.provider}: {exc.message}")) from exc

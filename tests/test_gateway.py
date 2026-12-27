@@ -3,6 +3,18 @@ import httpx
 from httpx import ASGITransport, AsyncClient
 from asgi_lifespan import LifespanManager
 from gateway.main import app
+from gateway.providers.errors import ProviderError
+
+class FakeProvider:
+    def __init__(self, response=None, error=None):
+        self.response = response
+        self.error = error
+
+    async def chat(self, request):
+        if self.error:
+            raise self.error
+
+        return self.response
 
 def mock_success(request):
     return httpx.Response(
@@ -59,13 +71,27 @@ async def test_gateway_health():
 
     assert response.status_code == 200
     
-@pytest.mark.anyio   
+@pytest.mark.anyio
 async def test_gateway_forwarded_successfully():
     async with LifespanManager(app):
-        await app.state.client.aclose() #close the existing client to replace it with a mock transport
-        app.state.client = httpx.AsyncClient(
-        transport=httpx.MockTransport(mock_success)
+        app.state.providers["groq"] = FakeProvider(
+            response={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Hello from mock!"
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30
+                }
+            }
         )
+
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="http://test"
@@ -73,22 +99,26 @@ async def test_gateway_forwarded_successfully():
             response = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "gpt-4",
+                    "model": "fast",
                     "messages": [
                         {"role": "user", "content": "Hello"}
                     ]
                 }
             )
+
     assert response.status_code == 200
-    assert response.json()["choices"][0]["message"]["content"] == "Hello from mock!"
-    
+    assert response.json()["choices"][0]["message"]["content"] == "Hello from mock!"    
 @pytest.mark.anyio
 async def test_gateway_forwarded_failure():
+    error = ProviderError(
+        provider="groq",
+        message="Provider returned an error",
+        status_code=500
+    )
+
     async with LifespanManager(app):
-        await app.state.client.aclose() #close the existing client to replace it with a mock transport
-        app.state.client = httpx.AsyncClient(
-        transport=httpx.MockTransport(mock_failure)
-        )
+        app.state.providers["groq"] = FakeProvider(error=error)
+
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="http://test"
@@ -96,23 +126,67 @@ async def test_gateway_forwarded_failure():
             response = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "gpt-4",
+                    "model": "fast",
                     "messages": [
                         {"role": "user", "content": "Hello"}
                     ]
                 }
             )
+
     assert response.status_code == 502
-    assert response.json()["detail"] == "Mock provider returned an error: 500"
+    assert response.json()["detail"] == "groq: Provider returned an error"
+# @pytest.mark.anyio
+# async def test_gateway_streaming():
+#     async with LifespanManager(app):
+#         await app.state.client.aclose()
+
+#         app.state.client = httpx.AsyncClient(
+#             transport=httpx.MockTransport(mock_stream)
+#         )
+
+#         async with AsyncClient(
+#             transport=ASGITransport(app=app),
+#             base_url="http://test"
+#         ) as client:
+#             response = await client.post(
+#                 "/v1/chat/completions",
+#                 json={
+#                     "model": "gpt-4",
+#                     "messages": [
+#                         {"role": "user", "content": "Hello"}
+#                     ],
+#                     "stream": True
+#                 }
+#             )
+
+#     assert response.status_code == 200
+#     assert "text/event-stream" in response.headers["content-type"]
+#     assert "Hello" in response.text
+#     assert "there" in response.text
+#     assert "data: [DONE]" in response.text
     
 @pytest.mark.anyio
-async def test_gateway_streaming():
+async def test_gateway_routes_to_ollama():
     async with LifespanManager(app):
-        await app.state.client.aclose()
-
-        app.state.client = httpx.AsyncClient(
-            transport=httpx.MockTransport(mock_stream)
+        fake_ollama = FakeProvider(
+            response={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Hello from local!"
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 5,
+                    "total_tokens": 10
+                }
+            }
         )
+
+        app.state.providers["ollama"] = fake_ollama
 
         async with AsyncClient(
             transport=ASGITransport(app=app),
@@ -121,16 +195,32 @@ async def test_gateway_streaming():
             response = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "gpt-4",
+                    "model": "local",
                     "messages": [
                         {"role": "user", "content": "Hello"}
-                    ],
-                    "stream": True
+                    ]
                 }
             )
 
     assert response.status_code == 200
-    assert "text/event-stream" in response.headers["content-type"]
-    assert "Hello" in response.text
-    assert "there" in response.text
-    assert "data: [DONE]" in response.text
+    assert response.json()["choices"][0]["message"]["content"] == "Hello from local!"
+    
+@pytest.mark.anyio
+async def test_unknown_model_alias():
+    async with LifespanManager(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "unknown-model",
+                    "messages": [
+                        {"role": "user", "content": "Hello"}
+                    ]
+                }
+            )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Unknown model alias: unknown-model"

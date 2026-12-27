@@ -1,0 +1,8 @@
+models:
+  fast:
+    provider: groq
+    model: openai/gpt-oss-20b
+
+  local:
+    provider: ollama
+    model: qwen3:4b
