@@ -11,6 +11,7 @@ from gateway.providers.ollama import OllamaProvider
 from gateway.providers.groq import GroqProvider
 from gateway.model_registry import resolve_model
 from gateway.providers.errors import ProviderError
+from gateway.providers.mock import MockProvider
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
@@ -59,7 +60,8 @@ async def lifespan(app: FastAPI):
 
     app.state.providers = {
         "ollama": OllamaProvider(app.state.client),
-        "groq": GroqProvider(app.state.client, GROQ_API_KEY)
+        "groq": GroqProvider(app.state.client, GROQ_API_KEY), 
+        "mock": MockProvider(app.state.client)
     }
 
     yield

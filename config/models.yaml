@@ -6,3 +6,7 @@ models:
   local:
     provider: ollama
     model: qwen3:4b
+
+  test:
+    provider: mock
+    model: dummy_model
